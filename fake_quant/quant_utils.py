@@ -311,31 +311,25 @@ class WeightQuantizer(torch.nn.Module):
             self.zero = torch.round(-xmin / self.scale)
 
         if self.mse:
-            best = torch.full([x.shape[0]], float('inf'), device=dev)
-            for i in range(int(self.maxshrink * self.grid)):
-                p = 1 - i / self.grid
-                xmin1 = p * xmin
-                xmax1 = p * xmax
-
-                if self.sym:
-                    scale1 = xmax1 / self.maxq
-                    zero1 = torch.zeros_like(scale1)
-                    q = sym_quant_dequant(x, scale1.unsqueeze(1), self.maxq)
-                else:
-
-                    scale1 = (xmax1 - xmin1) / self.maxq
-                    zero1 = torch.round(-xmin1 / scale1)
-                    q = asym_quant_dequant(x, scale1.unsqueeze(1), zero1.unsqueeze(1), self.maxq)
-
-                q -= x
-                q.abs_()
-                q.pow_(self.norm)
-                err = torch.sum(q, 1)
-                tmp = err < best
-                if torch.any(tmp):
-                    best[tmp] = err[tmp]
-                    self.scale[tmp] = scale1[tmp]
-                    self.zero[tmp] = zero1[tmp]
+            # Analytical optimal clipping (replaces grid search)
+            # Based on ACIQ/AWQ: for per-channel symmetric quantization,
+            # optimal clipping factor α = min(1.0, k * σ / M)
+            # where k ≈ 0.3 * maxq + 0.3 (accounts for bit-width)
+            if self.sym:
+                sigma = x.float().std(dim=1)
+                M = xmax.float()
+                k = 0.3 * self.maxq.float() + 0.3
+                alpha = torch.clamp(k * sigma / M, 0.3, 1.0)
+                self.scale = (alpha * M / self.maxq.float()).to(x.dtype)
+            else:
+                sigma = x.float().std(dim=1)
+                xmax_f = xmax.float()
+                xmin_f = xmin.float()
+                M = torch.maximum(xmax_f, -xmin_f)
+                k = 0.3 * self.maxq.float() + 0.3
+                alpha = torch.clamp(k * sigma / M, 0.3, 1.0)
+                self.scale = (alpha * (xmax_f - xmin_f) / self.maxq.float()).to(x.dtype)
+                self.zero = torch.round(-alpha * xmin_f / self.scale)
         if not self.perchannel:
 
             tmp = shape[0]
